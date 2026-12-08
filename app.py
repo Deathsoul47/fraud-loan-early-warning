@@ -9,6 +9,7 @@ from typing import Dict
 import pandas as pd
 import streamlit as st
 
+from agent import resolve_api_key, run_risk_agent
 from data_generator import FEATURE_COLUMNS, load_or_create_dataset
 from explainer import explain_risk_reasons, format_hour, get_risk_status
 from train_models import ensure_models_ready, train_and_save_models
@@ -69,6 +70,10 @@ def init_session_defaults() -> None:
     for field, default_value in PRESETS["normal"].items():
         if field not in st.session_state:
             st.session_state[field] = default_value
+    if "agent_history" not in st.session_state:
+        st.session_state["agent_history"] = []
+    if "agent_interaction_id" not in st.session_state:
+        st.session_state["agent_interaction_id"] = None
 
 
 def apply_preset(preset_key: str) -> None:
@@ -99,6 +104,25 @@ def predict_risk_scores(rf_model, nn_model, user_inputs: Dict[str, int]) -> Dict
 def main() -> None:
     init_session_defaults()
     rf_model, nn_model, report = load_models_and_report()
+
+    # Sidebar: Optional Gemini API key for the Agentic AI Risk Investigator
+    with st.sidebar:
+        st.header("🤖 AI Agent Settings")
+        sidebar_api_key = st.text_input(
+            "Gemini API Key",
+            type="password",
+            placeholder="Paste key or set GEMINI_API_KEY",
+            help="Kept only in memory for this session and never written to disk.",
+        )
+        active_api_key = resolve_api_key(sidebar_api_key)
+        if active_api_key:
+            st.success("Gemini API key detected — AI Investigator is ready.")
+        else:
+            st.info(
+                "Optional: Paste a Gemini API key from Google AI Studio "
+                "(https://aistudio.google.com/) to unlock the AI Risk Investigator. "
+                "The ML Risk Checker works offline without a key."
+            )
 
     st.title("🛡️ Fraud & Loan Default Early-Warning Engine")
     st.markdown(
@@ -301,6 +325,105 @@ def main() -> None:
                     delta=nn_status["badge_text"],
                     delta_color="off",
                 )
+
+        st.divider()
+        st.subheader("🤖 AI Risk Investigator (Agentic Assistant)")
+        st.caption(
+            "Ask follow-up questions in plain English. The AI Agent can test "
+            "what-if scenarios with your models, check similar past cases, and "
+            "draft customer messages."
+        )
+
+        if not active_api_key:
+            st.info(
+                "Add your Gemini API key in the left sidebar (or set the "
+                "`GEMINI_API_KEY` environment variable) to ask the AI Agent questions."
+            )
+        else:
+            q_col1, q_col2, q_col3 = st.columns(3)
+            chosen_prompt = None
+            with q_col1:
+                if st.button("🔍 How can this case become Safe?", width="stretch"):
+                    chosen_prompt = (
+                        "What changes (such as a smaller loan amount or better credit) "
+                        "would bring this case into the Safe (Low Risk) range? "
+                        "Please test a realistic option with your simulation tool."
+                    )
+            with q_col2:
+                if st.button("📊 Compare with similar past cases", width="stretch"):
+                    chosen_prompt = (
+                        "Check our historical sample data for borrowers with a similar "
+                        "profile and explain how often they were Safe vs. Risky."
+                    )
+            with q_col3:
+                if st.button("✉️ Draft a polite customer message", width="stretch"):
+                    chosen_prompt = (
+                        "Draft a short, polite message to the customer explaining the "
+                        "status and next step in plain, friendly English."
+                    )
+
+            with st.form("agent_question_form", clear_on_submit=True):
+                custom_question = st.text_input(
+                    "Or ask your own question:",
+                    placeholder="e.g., What if they request $12,000 instead of the current loan amount?",
+                )
+                submitted = st.form_submit_button("Ask AI Agent")
+                if submitted and custom_question.strip():
+                    chosen_prompt = custom_question.strip()
+
+            if chosen_prompt:
+                with st.status("🤖 AI Agent is investigating this case...", expanded=True) as status_box:
+                    try:
+                        agent_result = run_risk_agent(
+                            user_question=chosen_prompt,
+                            current_inputs=user_inputs,
+                            current_scores=scores,
+                            api_key=active_api_key,
+                            previous_interaction_id=st.session_state["agent_interaction_id"],
+                            on_progress=lambda msg: status_box.write(f"• {msg}"),
+                        )
+                        st.session_state["agent_interaction_id"] = agent_result["interaction_id"]
+                        st.session_state["agent_history"].append(
+                            {
+                                "question": chosen_prompt,
+                                "tool_actions": agent_result["tool_actions"],
+                                "answer": agent_result["answer"],
+                            }
+                        )
+                        status_box.update(
+                            label="✅ Investigation complete!",
+                            state="complete",
+                            expanded=False,
+                        )
+                    except Exception as exc:
+                        status_box.update(
+                            label="⚠️ Could not finish AI investigation",
+                            state="error",
+                            expanded=True,
+                        )
+                        st.error(
+                            f"Could not get a reply from Gemini ({type(exc).__name__}): {exc}"
+                        )
+                        st.caption(
+                            "Tip: Double-check that you pasted your complete API key in the "
+                            "sidebar (no extra spaces) and that your internet connection allows "
+                            "requests to Google AI / Vertex AI."
+                        )
+
+            if st.session_state["agent_history"]:
+                for entry in reversed(st.session_state["agent_history"]):
+                    with st.container(border=True):
+                        st.markdown(f"**You asked:** {entry['question']}")
+                        if entry["tool_actions"]:
+                            with st.expander("🛠️ Steps the AI Agent took", expanded=False):
+                                for action_line in entry["tool_actions"]:
+                                    st.markdown(f"- {action_line}")
+                        st.markdown(entry["answer"])
+
+                if st.button("Clear AI Conversation"):
+                    st.session_state["agent_history"] = []
+                    st.session_state["agent_interaction_id"] = None
+                    st.rerun()
 
     with tab_models:
         st.subheader("How Both Models Were Tested (In Plain English)")
